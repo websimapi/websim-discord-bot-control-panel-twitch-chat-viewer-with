@@ -1,0 +1,280 @@
+<html><head><base href="/">
+<title>Discord Bot Control Panel - Twitch Chat Viewer with TTS</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>
+  .chat-container {
+    height: 600px;
+    overflow-y: auto;
+    background-color: #1a1a1a;
+    color: #fff;
+    padding: 20px;
+    border-radius: 8px;
+  }
+  .control-panel {
+    background-color: #2a2a2a;
+    padding: 20px;
+    border-radius: 8px; 
+    margin-bottom: 20px;
+  }
+  .tts-controls {
+    margin-top: 10px;
+    padding: 10px;
+    background-color: #333;
+    border-radius: 4px;
+  }
+  .chat-message {
+    padding: 5px 10px;
+    margin: 5px 0;
+    border-radius: 4px;
+    background-color: #2a2a2a;
+  }
+  body {
+    background-color: #121212;
+    color: #fff;
+    padding: 20px;
+  }
+  .username {
+    font-weight: bold;
+    color: #ff69b4;
+  }
+  .tts-queue {
+    margin-top: 20px;
+    background: #2a2a2a;
+    padding: 15px;
+    border-radius: 8px;
+  }
+  .queue-item {
+    background: #333;
+    padding: 8px;
+    margin: 5px 0;
+    border-radius: 4px;
+  }
+  .debug-panel {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: rgba(0,0,0,0.8);
+    padding: 10px;
+    border-radius: 4px;
+    color: #fff;
+  }
+</style>
+</head>
+<body>
+
+<div class="container">
+  <h1 class="mb-4">Discord Bot Control Panel</h1>
+  
+  <div class="control-panel">
+    <div class="row">
+      <div class="col-md-6">
+        <div class="mb-3">
+          <label for="twitchChannel" class="form-label">Twitch Channel</label>
+          <input type="text" class="form-control" id="twitchChannel" placeholder="Enter channel name">
+        </div>
+      </div>
+      <div class="col-md-6">
+        <div class="mb-3">
+          <label class="form-label">Connection Status</label>
+          <div id="status" class="alert alert-warning">Disconnected</div>
+        </div>
+      </div>
+    </div>
+    <button class="btn btn-primary" onclick="connectToChannel()">Connect</button>
+    <button class="btn btn-danger" onclick="disconnect()">Disconnect</button>
+    
+    <div class="tts-controls">
+      <div class="form-check form-switch">
+        <input class="form-check-input" type="checkbox" id="ttsEnabled" checked>
+        <label class="form-check-label" for="ttsEnabled">Enable TTS</label>
+      </div>
+      <div class="mb-3">
+        <label for="ttsRate" class="form-label">TTS Speed: <span id="ttsRateValue">1</span>x</label>
+        <input type="range" class="form-range" id="ttsRate" min="0.5" max="2" step="0.1" value="1">
+      </div>
+      <div class="mb-3">
+        <label for="ttsVolume" class="form-label">Volume: <span id="ttsVolumeValue">1</span></label>
+        <input type="range" class="form-range" id="ttsVolume" min="0" max="1" step="0.1" value="1">
+      </div>
+    </div>
+  </div>
+
+  <div class="chat-container" id="chatContainer"></div>
+</div>
+
+<div class="debug-panel">
+  <button onclick="forceResetTTS()" class="btn btn-warning btn-sm">Reset TTS</button>
+  <div id="ttsDebugInfo"></div>
+</div>
+
+<script>
+// Improved TTS Manager with duplicate prevention
+class TTSManager {
+  constructor() {
+    this.voices = [];
+    this.utterQueue = [];
+    this.isSpeaking = false;
+    this.spokenMessages = new Set(); // Track already spoken messages
+    this.initialize();
+  }
+
+  async initialize() {
+    this.voices = speechSynthesis.getVoices();
+    if (this.voices.length === 0) {
+      await new Promise(resolve => {
+        speechSynthesis.onvoiceschanged = () => {
+          this.voices = speechSynthesis.getVoices().filter(v => v.lang.startsWith('en'));
+          resolve();
+        };
+      });
+    }
+    setInterval(() => this.cleanupHistory(), 60000); // Cleanup every minute
+  }
+
+  // Generate unique message ID to prevent duplicates
+  getMessageId(username, message) {
+    return `${username}:${message}:${Date.now()}`;
+  }
+
+  addToQueue(username, message) {
+    const messageId = this.getMessageId(username, message);
+    
+    // Check if message was recently spoken
+    if (this.spokenMessages.has(messageId)) {
+      console.log('Duplicate message prevented:', messageId);
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance();
+    utterance.text = `${username} says ${message}`;
+    utterance.rate = parseFloat(document.getElementById('ttsRate').value);
+    utterance.volume = parseFloat(document.getElementById('ttsVolume').value);
+    
+    // Assign consistent voice based on username
+    const voiceIndex = Math.abs(this.hashUsername(username)) % this.voices.length;
+    utterance.voice = this.voices[voiceIndex];
+
+    // Track this message
+    this.spokenMessages.add(messageId);
+    this.utterQueue.push({utterance, messageId});
+    
+    if (!this.isSpeaking) {
+      this.processQueue();
+    }
+  }
+
+  processQueue() {
+    if (this.utterQueue.length === 0 || this.isSpeaking) return;
+
+    this.isSpeaking = true;
+    const {utterance, messageId} = this.utterQueue[0];
+
+    utterance.onend = () => {
+      this.utterQueue.shift();
+      this.isSpeaking = false;
+      this.processQueue();
+    };
+
+    utterance.onerror = () => {
+      this.utterQueue.shift();
+      this.isSpeaking = false;
+      this.processQueue();
+    };
+
+    speechSynthesis.speak(utterance);
+  }
+
+  // Cleanup old messages from history
+  cleanupHistory() {
+    const now = Date.now();
+    for (const messageId of this.spokenMessages) {
+      const timestamp = parseInt(messageId.split(':')[2]);
+      if (now - timestamp > 300000) { // Remove after 5 minutes
+        this.spokenMessages.delete(messageId);
+      }
+    }
+  }
+
+  hashUsername(username) {
+    let hash = 0;
+    for (let i = 0; i < username.length; i++) {
+      hash = ((hash << 5) - hash) + username.charCodeAt(i);
+      hash = hash & hash;
+    }
+    return Math.abs(hash);
+  }
+
+  reset() {
+    speechSynthesis.cancel();
+    this.isSpeaking = false;
+    this.utterQueue = [];
+    this.spokenMessages.clear();
+  }
+}
+
+// Initialize TTS and WebSocket handling
+const ttsManager = new TTSManager();
+let ws;
+
+function connectToChannel() {
+  const channel = document.getElementById('twitchChannel').value.toLowerCase();
+  if (!channel) {
+    alert('Please enter a channel name');
+    return;
+  }
+
+  ws = new WebSocket('ws://localhost:3000');
+  
+  ws.onopen = () => {
+    document.getElementById('status').className = 'alert alert-success';
+    document.getElementById('status').textContent = 'Connected';
+    ws.send(JSON.stringify({type: 'setChannel', channel}));
+  };
+
+  ws.onmessage = event => {
+    const data = JSON.parse(event.data);
+    if (data.type === 'chat') {
+      addChatMessage(data.username, data.message);
+      if (document.getElementById('ttsEnabled').checked) {
+        ttsManager.addToQueue(data.username, data.message);
+      }
+    }
+  };
+
+  ws.onclose = () => {
+    document.getElementById('status').className = 'alert alert-warning';
+    document.getElementById('status').textContent = 'Disconnected';
+  };
+}
+
+function disconnect() {
+  if (ws) ws.close();
+  ttsManager.reset();
+}
+
+function addChatMessage(username, message) {
+  const container = document.getElementById('chatContainer');
+  const messageDiv = document.createElement('div');
+  messageDiv.className = 'chat-message';
+  messageDiv.innerHTML = `<span class="username">${username}</span>: ${message}`;
+  container.appendChild(messageDiv);
+  container.scrollTop = container.scrollHeight;
+}
+
+function forceResetTTS() {
+  ttsManager.reset();
+}
+
+// Event listeners for controls
+document.getElementById('ttsRate').addEventListener('input', e => {
+  document.getElementById('ttsRateValue').textContent = e.target.value;
+});
+
+document.getElementById('ttsVolume').addEventListener('input', e => {
+  document.getElementById('ttsVolumeValue').textContent = e.target.value;
+});
+</script>
+
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"4c6229722a6346bc8eb5cb0e5eae5d41","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+</body>
+</html>
